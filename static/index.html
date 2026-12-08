@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>TikHub · 发现值得 Star 的开源工程</title>
+  <link rel="stylesheet" href="/css/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Apple Frosted Unified Top Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand" role="button" tabindex="0" id="brand-home">
+          <img src="/img/app-icon.png" class="brand-icon" alt="TikHub" />
+          <span class="brand-name">TikHub</span>
+        </div>
+      </div>
+
+      <nav class="segmented-tabs" aria-label="主导航">
+        <button class="tab-btn active" data-tab="feed" id="tab-feed">发现</button>
+        <button class="tab-btn" data-tab="saved" id="tab-saved">
+          灵感库 <span class="tab-count" id="saved-count-badge">0</span>
+        </button>
+      </nav>
+
+      <div class="topbar-actions">
+        <button class="btn btn-tint" id="btn-refresh" title="从 GitHub Trending / Search / HN / Reddit 拉取最新热门工程">
+          <svg class="sf-icon" id="refresh-spinner" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+            <polyline points="21 3 21 9 15 9" />
+          </svg>
+          <span class="btn-label">刷新</span>
+        </button>
+        <button class="btn btn-ghost-icon" id="btn-settings" title="偏好设置" aria-label="偏好设置">
+          <svg class="sf-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Live Refresh Progress Banner -->
+    <div id="refresh-banner" class="refresh-banner hidden" role="status" aria-live="polite">
+      <div class="refresh-banner-inner">
+        <div class="refresh-text-row">
+          <span class="pulse-dot"></span>
+          <span id="refresh-message">准备刷新…</span>
+        </div>
+        <div class="refresh-bar-track">
+          <div id="refresh-bar-fill" class="refresh-bar-fill" style="width: 8%;"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Main Content -->
+    <main class="main-stage">
+      <!-- Discovery Feed View -->
+      <section id="view-feed" class="view-section active">
+        <div class="channel-bar" id="channel-bar" role="tablist" aria-label="频道筛选">
+          <button class="channel-pill active" data-channel="all">全部推荐</button>
+          <button class="channel-pill" data-channel="early_gem">早期黑马</button>
+          <button class="channel-pill" data-channel="viral_hit">全网爆款</button>
+          <button class="channel-pill" data-channel="creative_niche">脑洞创意</button>
+          <button class="channel-pill" data-channel="revival">老树开新花</button>
+          <button class="channel-pill" data-channel="AI / Agent">AI / Agent</button>
+          <button class="channel-pill" data-channel="开发效率">开发效率</button>
+        </div>
+
+        <div class="feed-layout">
+          <button class="nav-rail-btn hide-mobile" id="btn-prev-card" title="上一个 (↑ / K)" aria-label="上一个项目">
+            <svg class="sf-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="18 15 12 9 6 15" />
+            </svg>
+          </button>
+
+          <div class="card-viewport" id="card-viewport">
+            <div id="card-stage" class="card-stage"></div>
+          </div>
+
+          <button class="nav-rail-btn hide-mobile" id="btn-next-card" title="下一个 (↓ / J)" aria-label="下一个项目">
+            <svg class="sf-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="6 9 12 15 18 9" />
+            </svg>
+          </button>
+        </div>
+
+        <footer class="shortcut-hint hide-mobile">
+          <span><kbd>↑</kbd><kbd>↓</kbd> 切换</span>
+          <span><kbd>T</kbd> 翻译解读</span>
+          <span><kbd>S</kbd> 收藏</span>
+          <span><kbd>X</kbd> 不感兴趣</span>
+          <span><kbd>O</kbd> 打开仓库</span>
+          <span class="hint-divider">·</span>
+          <span id="feed-progress-indicator"></span>
+        </footer>
+      </section>
+
+      <!-- Saved Inspiration Gallery View -->
+      <section id="view-saved" class="view-section">
+        <div class="saved-container">
+          <div class="saved-toolbar">
+            <div class="search-wrap">
+              <svg class="search-icon sf-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="11" cy="11" r="8" />
+                <line x1="21" y1="21" x2="16.65" y2="16.65" />
+              </svg>
+              <input
+                type="search"
+                id="saved-search-input"
+                class="search-input"
+                placeholder="搜索项目名、AI 总结、标签或语言…"
+              />
+            </div>
+            <div id="saved-category-pills" class="category-pills"></div>
+          </div>
+          <div id="saved-grid" class="saved-grid"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- macOS System Settings Sheet Modal -->
+  <div id="settings-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+    <div class="modal-panel">
+      <div class="modal-header">
+        <div>
+          <h2 id="settings-title">设置</h2>
+          <p class="modal-subtitle">所有密钥与偏好仅保存在本机，不上传云端</p>
+        </div>
+        <button class="icon-close-btn" id="btn-close-settings" aria-label="关闭设置">
+          <svg class="sf-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
+        </button>
+      </div>
+
+      <div class="modal-body">
+        <!-- Group 1: AI Model -->
+        <div class="settings-group">
+          <div class="section-title-row">
+            <h3>AI 总结与质检（可选）</h3>
+            <div class="preset-chips">
+              <button type="button" class="chip-btn" data-preset="deepseek">DeepSeek</button>
+              <button type="button" class="chip-btn" data-preset="openai">OpenAI</button>
+              <button type="button" class="chip-btn" data-preset="siliconflow">SiliconFlow</button>
+            </div>
+          </div>
+
+          <label class="field">
+            <span>API Key <em id="hint-llm-key" class="field-hint"></em></span>
+            <div class="input-with-btn">
+              <input type="password" id="set-llm-key" placeholder="sk-...（留空保持不变）" autocomplete="off" />
+              <button type="button" class="btn btn-outline" id="btn-test-ai">测试</button>
+              <button type="button" class="btn btn-tint" id="btn-translate-batch" title="用 DeepSeek 批量翻译已有英文项目">翻译已有项目</button>
+            </div>
+            <span id="test-ai-status" class="inline-status"></span>
+          </label>
+
+          <label class="apple-switch-row" style="margin-top: 2px;">
+            <span>后台自动翻译后续卡片（DeepSeek）</span>
+            <span class="apple-switch">
+              <input type="checkbox" id="set-auto-translate" checked />
+              <span class="apple-slider"></span>
+            </span>
+          </label>
+        </div>
+
+        <!-- Group 2: GitHub Cold Start -->
+        <div class="settings-group">
+          <div class="section-title-row">
+            <h3>GitHub 喜好冷启动</h3>
+          </div>
+
+          <label class="field">
+            <span>你的 GitHub 用户名（读取公开 Stars 生成初始兴趣画像）</span>
+            <div class="input-with-btn">
+              <input type="text" id="set-gh-user" placeholder="例如 torvalds" />
+              <button type="button" class="btn btn-outline" id="btn-cold-start">同步冷启动</button>
+            </div>
+          </label>
+
+          <div id="cold-start-summary" class="cold-start-box hidden"></div>
+        </div>
+
+        <!-- Group 3: Advanced macOS Disclosure -->
+        <details class="advanced-details">
+          <summary>更多高级选项（自定义接口 / 自动 Star / 代理 / 存储）</summary>
+          <div class="advanced-body">
+            <div class="form-grid">
+              <label class="field">
+                <span>API Base URL</span>
+                <input type="text" id="set-llm-base" placeholder="https://api.deepseek.com/v1" />
+              </label>
+              <label class="field">
+                <span>模型名称（Model）</span>
+                <input type="text" id="set-llm-model" placeholder="deepseek-chat" />
+              </label>
+            </div>
+
+            <div class="form-grid">
+              <label class="field">
+                <span>Embedding 模型（DeepSeek 留空即可）</span>
+                <input type="text" id="set-emb-model" placeholder="留空则使用轻量语义向量引擎" />
+              </label>
+              <label class="field">
+                <span>
+                  GitHub PAT（可选）
+                  <em id="hint-gh-token" class="field-hint"></em>
+                </span>
+                <input type="password" id="set-gh-token" placeholder="ghp_...（留空保持不变）" autocomplete="off" />
+                <span class="field-help">
+                  提高抓取额度并支持自动 Star ·
+                  <a href="https://github.com/settings/tokens/new?scopes=public_repo&description=TikHub" target="_blank" rel="noopener">生成 Token ↗</a>
+                </span>
+              </label>
+            </div>
+
+            <label class="apple-switch-row">
+              <span>点击「收藏」时同步为真实 GitHub Star</span>
+              <span class="apple-switch">
+                <input type="checkbox" id="set-auto-star" />
+                <span class="apple-slider"></span>
+              </span>
+            </label>
+
+            <div class="form-grid">
+              <label class="field">
+                <span>HTTP 代理地址（默认跟随系统）</span>
+                <input type="text" id="set-proxy-url" placeholder="例如 http://127.0.0.1:7890" />
+              </label>
+              <div class="field">
+                <span>缓存与存储 <em id="storage-stats-text" class="field-hint" style="color:var(--text-muted);"></em></span>
+                <div class="inline-actions" style="margin-top: 2px;">
+                  <button type="button" class="btn btn-outline" id="btn-prune-storage">清理旧缓存</button>
+                  <button type="button" class="btn btn-outline" id="btn-reset-seen">重置已刷记录</button>
+                  <button type="button" class="btn btn-outline" id="btn-load-demo-from-settings">演示卡片</button>
+                </div>
+                <span class="field-help">图片与 GIF 仅存内存，关窗即清零；数据库每次刷新自动清理过期旧项目。</span>
+              </div>
+            </div>
+          </div>
+        </details>
+      </div>
+
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost" id="btn-cancel-settings">取消</button>
+        <button type="button" class="btn btn-primary" id="btn-save-settings">完成</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- DeepSeek Chinese Translation Reader Sheet Modal -->
+  <div id="translate-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="translate-title">
+    <div class="modal-panel translate-panel">
+      <div class="modal-header">
+        <div>
+          <h2 id="translate-title">中文深度解读</h2>
+          <p class="modal-subtitle" id="translate-repo-name"></p>
+        </div>
+        <button class="icon-close-btn" id="btn-close-translate" aria-label="关闭解读">
+          <svg class="sf-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body" id="translate-body"></div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-tint" id="btn-copy-ai-prompt-modal">复制 AI 安装指令</button>
+        <button type="button" class="btn btn-outline" id="btn-retranslate">↻ 重新翻译</button>
+        <button type="button" class="btn btn-primary" id="btn-done-translate">完成</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Image Lightbox Modal -->
+  <div id="lightbox-modal" class="lightbox-backdrop hidden" role="dialog" aria-modal="true">
+    <button class="lightbox-close" id="btn-close-lightbox" aria-label="关闭大图">✕</button>
+    <img id="lightbox-img" src="" alt="项目演示大图" />
+  </div>
+
+  <!-- Toast Stack -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

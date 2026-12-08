@@ -1,0 +1,18 @@
+# macOS
+.DS_Store
+
+# Built desktop app bundle (rebuild via ./build_app.sh)
+TikHub.app/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Local runtime data & SQLite databases
+data/
+*.db
+*.db-wal
+*.db-shm
