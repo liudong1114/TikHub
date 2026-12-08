@@ -4,6 +4,7 @@ import { api } from "./api.js";
 import { FeedController } from "./feed.js";
 import { copyAiInstallPrompt } from "./prompt.js";
 import { SavedController } from "./saved.js";
+import { SearchController } from "./search.js";
 import { SettingsController } from "./settings.js";
 
 const toastContainer = document.getElementById("toast-container");
@@ -82,6 +83,7 @@ document.getElementById("btn-retranslate").addEventListener("click", async () =>
     const res = await api.translateRepo(activeTranslateRepo.id, true);
     if (res.repo && feedCtrl) {
       feedCtrl.applyTranslatedRepo(res.repo);
+      if (searchCtrl) searchCtrl.applyTranslatedRepo(res.repo);
       activeTranslateRepo = res.repo;
     }
     renderTranslationBody(res.translation || {});
@@ -136,6 +138,7 @@ lightboxModal.addEventListener("click", (e) => {
 
 let feedCtrl = null;
 let savedCtrl = null;
+let searchCtrl = null;
 let settingsCtrl = null;
 let activeEventSource = null;
 
@@ -182,7 +185,7 @@ function attachRefreshStream() {
         activeEventSource = null;
         if (data.stage === "completed") {
           showToast(data.message || "刷新完成");
-          feedCtrl.loadInitial(true);
+          feedCtrl.reloadAll();
         } else if (data.stage === "error") {
           showToast(data.message || "刷新失败");
           if (feedCtrl.items.length === 0) {
@@ -219,8 +222,11 @@ async function triggerRefresh() {
 
 settingsCtrl = new SettingsController({
   onToast: showToast,
-  onFeedNeedReload: () => feedCtrl.loadInitial(true),
-  onSettingsChanged: (cfg) => feedCtrl.setTranslateConfig(cfg),
+  onFeedNeedReload: () => feedCtrl.reloadAll(),
+  onSettingsChanged: (cfg) => {
+    feedCtrl.setTranslateConfig(cfg);
+    if (searchCtrl) searchCtrl.setTranslateConfig(cfg);
+  },
 });
 
 feedCtrl = new FeedController({
@@ -230,6 +236,23 @@ feedCtrl = new FeedController({
   onTriggerRefresh: triggerRefresh,
   onOpenLightbox: openLightbox,
   onOpenTranslation: openTranslationSheet,
+  onSavedStateChanged: (id, isSaved) => {
+    if (searchCtrl) searchCtrl.syncSavedState(id, isSaved);
+  },
+});
+
+searchCtrl = new SearchController({
+  onToast: showToast,
+  onCountsChanged: updateCounts,
+  onOpenTranslation: openTranslationSheet,
+  onOpenSettings: () => settingsCtrl.open(),
+  onOpenLightbox: openLightbox,
+  onEnterSearch: () => feedCtrl.flushCurrentDwell(),
+  onExitSearch: () => {
+    const cur = feedCtrl.currentItem();
+    if (cur) feedCtrl._startDwell(cur.id);
+  },
+  onSavedStateChanged: (id, isSaved) => feedCtrl.syncSavedState(id, isSaved),
 });
 
 savedCtrl = new SavedController({
@@ -237,7 +260,10 @@ savedCtrl = new SavedController({
   onCountsChanged: updateCounts,
   onOpenTranslation: openTranslationSheet,
   onOpenSettings: () => settingsCtrl.open(),
-  onItemRemoved: (id) => feedCtrl.syncUnsaved(id),
+  onItemRemoved: (id) => {
+    feedCtrl.syncUnsaved(id);
+    if (searchCtrl) searchCtrl.syncSavedState(id, false);
+  },
 });
 
 // Tab switching
@@ -250,7 +276,7 @@ function switchTab(tabName) {
   if (tabName === "saved") {
     feedCtrl.flushCurrentDwell();
     savedCtrl.load();
-  } else {
+  } else if (!searchCtrl || !searchCtrl.isSearchActive()) {
     const cur = feedCtrl.currentItem();
     if (cur) feedCtrl._startDwell(cur.id);
   }
@@ -259,7 +285,10 @@ function switchTab(tabName) {
 tabBtns.forEach((btn) => {
   btn.addEventListener("click", () => switchTab(btn.dataset.tab));
 });
-document.getElementById("brand-home").addEventListener("click", () => switchTab("feed"));
+document.getElementById("brand-home").addEventListener("click", () => {
+  switchTab("feed");
+  if (searchCtrl) searchCtrl.exitSearch();
+});
 document.getElementById("btn-settings").addEventListener("click", () => settingsCtrl.open());
 refreshBtn.addEventListener("click", triggerRefresh);
 
@@ -278,6 +307,14 @@ document.addEventListener("keydown", (e) => {
       settingsCtrl.close();
       return;
     }
+    if (
+      document.getElementById("view-feed").classList.contains("active") &&
+      searchCtrl &&
+      searchCtrl.isSearchActive()
+    ) {
+      searchCtrl.exitSearch();
+      return;
+    }
   }
   if (
     settingsCtrl.isOpen() ||
@@ -289,6 +326,13 @@ document.addEventListener("keydown", (e) => {
   const tag = (document.activeElement && document.activeElement.tagName) || "";
   if (tag === "INPUT" || tag === "TEXTAREA") return;
   if (!document.getElementById("view-feed").classList.contains("active")) return;
+
+  if (e.key === "/" && searchCtrl) {
+    e.preventDefault();
+    searchCtrl.focusInput();
+    return;
+  }
+  if (searchCtrl && searchCtrl.isSearchActive()) return;
 
   feedCtrl.handleKeydown(e);
 });
@@ -309,6 +353,12 @@ window.addEventListener("beforeunload", () => {
       hasLlmKey: Boolean(health.has_llm_key),
       autoTranslate: health.auto_translate !== false,
     });
+    if (searchCtrl) {
+      searchCtrl.setTranslateConfig({
+        hasLlmKey: Boolean(health.has_llm_key),
+        autoTranslate: health.auto_translate !== false,
+      });
+    }
     const totalAvailable =
       Number((health.counts && health.counts.real_active) || 0) +
       Number((health.counts && health.counts.demo_active) || 0);

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import io
 import json
 import os
@@ -612,6 +613,245 @@ class TestHttpServerIntegration(unittest.TestCase):
         self.assertTrue(args.no_open)
         self.assertTrue(args.ready_marker)
         self.assertEqual(args.db_path, "/tmp/custom.db")
+
+
+class TestIntentSearch(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        db_path = os.path.join(self.tmp_dir.name, "search.db")
+        static_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "static"))
+        self.app = TikHubApp(db_path=db_path, static_dir=static_dir)
+        self.handler_cls = make_handler(self.app)
+
+    def tearDown(self) -> None:
+        self.tmp_dir.cleanup()
+
+    def _req(self, path: str, method: str = "GET", payload=None):
+        body_bytes = json.dumps(payload).encode("utf-8") if payload is not None else b""
+        lines = [
+            "{0} {1} HTTP/1.1".format(method, path),
+            "Host: 127.0.0.1:8765",
+            "Connection: close",
+        ]
+        if payload is not None:
+            lines.append("Content-Type: application/json")
+            lines.append("Content-Length: {0}".format(len(body_bytes)))
+        raw_req = ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8") + body_bytes
+        sock = _FakeSocket(raw_req)
+        self.handler_cls(sock, ("127.0.0.1", 50000), None)
+        head_raw, _, resp_body = sock._wfile.getvalue().partition(b"\r\n\r\n")
+        status_code = int(head_raw.decode("utf-8", errors="replace").split("\r\n")[0].split(" ", 2)[1])
+        return status_code, json.loads(resp_body.decode("utf-8", errors="replace"))
+
+    def test_heuristic_query_planner_and_quality_metrics(self) -> None:
+        from tikhub.search import compute_repo_quality_metrics, heuristic_plan_search_queries
+
+        plan = heuristic_plan_search_queries("本地 PDF 转 Markdown Python 工具")
+        self.assertEqual(plan["language_hint"], "Python")
+        self.assertTrue(plan["optimized_prompt"])
+        self.assertTrue(plan["suggested_refinements"])
+        self.assertTrue(any("pdf" in q.lower() and "markdown" in q.lower() for q in plan["queries"]))
+
+        # Fuzzy / misspelled English query still recovers relevant candidate
+        typo_plan = heuristic_plan_search_queries("markdwon pdf")
+        self.assertIn("markdown", typo_plan["keywords"])
+
+        # Short Chinese generative intent maps cleanly
+        img_plan = heuristic_plan_search_queries("生图")
+        self.assertIn("image", img_plan["keywords"])
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        good_repo = {
+            "full_name": "acme/pdf2md",
+            "description": "Fast local PDF to Markdown converter with layout preservation",
+            "language": "Python",
+            "topics": ["pdf", "markdown", "ocr"],
+            "license_name": "MIT",
+            "homepage": "https://example.com",
+            "stars": 4200,
+            "forks": 310,
+            "repo_size": 1200,
+            "pushed_at": now_iso,
+        }
+        stale_repo = {
+            "full_name": "old/tool",
+            "description": "misc",
+            "language": "",
+            "topics": [],
+            "license_name": "",
+            "homepage": "",
+            "stars": 15,
+            "forks": 0,
+            "repo_size": 10,
+            "pushed_at": "2019-01-01T00:00:00Z",
+        }
+        m_good = compute_repo_quality_metrics(good_repo, plan["keywords"])
+        m_stale = compute_repo_quality_metrics(stale_repo, plan["keywords"])
+        self.assertGreater(m_good["prelim_score"], m_stale["prelim_score"])
+        self.assertGreaterEqual(m_good["activity"], 95)
+        self.assertGreaterEqual(m_good["engineering"], 90)
+
+    def test_post_api_search_with_ai_and_fallback(self) -> None:
+        from tikhub.http_client import HttpResponse
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        def _fake_request(method: str, url: str, headers=None, data=None, timeout=None):
+            if "api.github.com/search/repositories" in url:
+                payload = {
+                    "items": [
+                        {
+                            "full_name": "acme/awesome-pdf",
+                            "html_url": "https://github.com/acme/awesome-pdf",
+                            "description": "Curated list of awesome PDF resources",
+                            "language": "Markdown",
+                            "topics": ["awesome", "pdf"],
+                            "stargazers_count": 9000,
+                            "forks_count": 800,
+                            "size": 50,
+                            "pushed_at": now_iso,
+                        },
+                        {
+                            "full_name": "acme/pdf-craft",
+                            "html_url": "https://github.com/acme/pdf-craft",
+                            "homepage": "https://pdfcraft.example.com",
+                            "description": "Convert scanned PDF books into clean Markdown locally",
+                            "language": "Python",
+                            "topics": ["pdf", "markdown", "ocr"],
+                            "license": {"spdx_id": "MIT"},
+                            "stargazers_count": 3200,
+                            "forks_count": 240,
+                            "size": 1400,
+                            "pushed_at": now_iso,
+                        },
+                        {
+                            "full_name": "acme/mini-pdf-notes",
+                            "html_url": "https://github.com/acme/mini-pdf-notes",
+                            "description": "Extract highlights from PDF to markdown",
+                            "language": "Python",
+                            "topics": ["pdf", "markdown"],
+                            "license": {"spdx_id": "Apache-2.0"},
+                            "stargazers_count": 280,
+                            "forks_count": 22,
+                            "size": 320,
+                            "pushed_at": now_iso,
+                        },
+                    ]
+                }
+                return HttpResponse(status=200, headers={}, body=json.dumps(payload).encode("utf-8"))
+
+            body_obj = json.loads((data or b"{}").decode("utf-8"))
+            sys_msg = body_obj["messages"][0]["content"]
+            if "优化专家" in sys_msg or "检索专家" in sys_msg:
+                content = json.dumps(
+                    {
+                        "optimized_prompt": "寻找可在本地将扫描 PDF 高精度转换为 Markdown 的 Python 开源工具",
+                        "intent_summary": "本地把 PDF 转换为 Markdown",
+                        "queries": ["pdf to markdown python", "scanned pdf markdown ocr", "pdf markdown"],
+                        "keywords": ["pdf", "markdown", "ocr"],
+                        "language_hint": "Python",
+                        "suggested_refinements": ["支持批量转换", "带桌面界面", "纯 CLI 轻量"],
+                    },
+                    ensure_ascii=False,
+                )
+            else:
+                content = json.dumps(
+                    {
+                        "results": [
+                            {
+                                "index": 0,
+                                "relevance": 95,
+                                "summary_zh": "本地将扫描版 PDF 高精度转成 Markdown。",
+                                "match_reason": "专为本地 PDF 转 Markdown 设计，带 OCR 与版面识别",
+                                "fit_tag": "最贴合",
+                            },
+                            {
+                                "index": 1,
+                                "relevance": 72,
+                                "summary_zh": "从 PDF 提取标注并导出为 Markdown。",
+                                "match_reason": "轻量工具，适合笔记导出场景",
+                                "fit_tag": "轻量易用",
+                            },
+                        ]
+                    },
+                    ensure_ascii=False,
+                )
+            resp_payload = {"choices": [{"message": {"content": content}}]}
+            return HttpResponse(status=200, headers={}, body=json.dumps(resp_payload, ensure_ascii=False).encode("utf-8"))
+
+        # Keep real HttpClient instance so github_get_json & post_json are exercised end-to-end
+        self.app.http_client.request = _fake_request
+        # Empty query rejected
+        st_bad, _ = self._req("/api/search", method="POST", payload={"query": "  "})
+        self.assertEqual(st_bad, 400)
+
+        # AI-assisted search
+        self.app.db.update_settings({"llm_api_key": "sk-test-key", "llm_model": "deepseek-chat"})
+        st, res = self._req("/api/search", method="POST", payload={"query": "想找个能把pdf搞成笔记格式的"})
+        self.assertEqual(st, 200)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["ai_used"])
+        self.assertIn("optimized_prompt", res["search_plan"])
+        self.assertEqual(len(res["search_plan"]["suggested_refinements"]), 3)
+        names = [it["full_name"] for it in res["items"]]
+        self.assertNotIn("acme/awesome-pdf", names)
+        self.assertEqual(names[0], "acme/pdf-craft")
+        self.assertGreaterEqual(res["items"][0]["quality_score"], res["items"][1]["quality_score"])
+        self.assertTrue(res["items"][0]["id"] > 0)
+
+        # Verify saved interaction works directly on search result id
+        st_save, save_res = self._req(
+            "/api/interact",
+            method="POST",
+            payload={"repo_id": res["items"][0]["id"], "event_type": "save"},
+        )
+        self.assertEqual(st_save, 200)
+        self.assertTrue(save_res["ok"])
+
+        # Fallback without LLM key still works even with typo/fuzzy input
+        self.app.db.update_settings({"llm_api_key": ""})
+        st_fb, res_fb = self._req("/api/search", method="POST", payload={"query": "markdwon pdf"})
+        self.assertEqual(st_fb, 200)
+        self.assertFalse(res_fb["ai_used"])
+        self.assertEqual(len(res_fb["items"]), 2)
+        self.assertTrue(res_fb["search_plan"]["optimized_prompt"])
+
+    def test_get_repo_detail_extracts_readme_images_and_excerpt(self) -> None:
+        from tikhub.http_client import HttpResponse
+
+        rid = self.app.db.upsert_repo(
+            {
+                "full_name": "acme/demo-app",
+                "description": "Visual desktop app",
+                "language": "Swift",
+                "stars": 1200,
+                "forks": 80,
+                "default_branch": "main",
+                "preview_images": ["https://opengraph.githubassets.com/1/acme/demo-app"],
+            }
+        )
+
+        readme_md = (
+            "# Demo App\n\n"
+            "![badge](https://img.shields.io/badge/license-MIT-blue.svg)\n"
+            "![screenshot](https://raw.githubusercontent.com/acme/demo-app/main/assets/demo.gif)\n\n"
+            "A clean native macOS app for organizing local PDFs and markdown notes effortlessly.\n"
+        )
+
+        def _fake_detail_req(method: str, url: str, headers=None, data=None, timeout=None):
+            if "raw.githubusercontent.com" in url:
+                return HttpResponse(status=200, headers={}, body=readme_md.encode("utf-8"))
+            return HttpResponse(status=404, headers={}, body=b"")
+
+        self.app.http_client.request = _fake_detail_req
+        st, detail = self._req("/api/repos/{0}/detail".format(rid))
+        self.assertEqual(st, 200)
+        self.assertTrue(detail["ok"])
+        self.assertIn("https://raw.githubusercontent.com/acme/demo-app/main/assets/demo.gif", detail["repo"]["preview_images"])
+        self.assertIn("clean native macOS app", detail["readme_excerpt"])
+        # Persisted back to SQLite as well
+        saved_repo = self.app.db.get_repo_by_id(rid)
+        self.assertIn("demo.gif", saved_repo["preview_images"][0])
 
 
 if __name__ == "__main__":

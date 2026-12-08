@@ -391,3 +391,200 @@ def test_ai_connection(client: HttpClient, settings: Dict[str, str]) -> Tuple[bo
         return False, "HTTP {0}: {1}".format(resp.status, err_text)
     except Exception as exc:
         return False, "请求异常：{0}".format(exc)
+
+
+_SEARCH_PLAN_PROMPT = (
+    "你是 GitHub 开源项目检索与提示词优化专家。用户的输入往往是模糊、口语化、不完整、带错别字，或者只说“像 XX 一样的开源替代品”。"
+    "请先真正理解用户想解决什么问题，再把他的模糊需求改写成一条清晰的优化搜索提示词，并拆解出多梯度英文 GitHub Search 关键词组合，"
+    "严格返回一个 JSON 对象（不要输出其他文字）：\n"
+    "{\n"
+    '  "optimized_prompt": "AI 帮用户优化后的清晰中文检索提示词，写明目标场景与核心能力（<=65字）",\n'
+    '  "intent_summary": "一句话短标题概括用户需求（<=35字中文）",\n'
+    '  "queries": [\n'
+    '    "精准检索词（2~3个核心英文词，不要用引号/OR/复杂符号）",\n'
+    '    "同义词或替代工具检索词（2~3个英文词，换一种常见表达）",\n'
+    '    "宽泛兜底词（1~2个最核心英文词，确保模糊场景也能召回结果）"\n'
+    "  ],\n"
+    '  "keywords": ["关键词1", "关键词2", "关键词3", "关键词4", "关键词5"],\n'
+    '  "language_hint": "仅当用户明确指定了编程语言时填写如 Python/Rust/Swift/Go/TypeScript，否则返回空字符串",\n'
+    '  "suggested_refinements": ["可选细化方向1（<=10字）", "可选细化方向2", "可选细化方向3"]\n'
+    "}"
+)
+
+
+def plan_search_queries_with_ai(
+    client: HttpClient,
+    user_query: str,
+    settings: Dict[str, str],
+) -> Tuple[bool, Dict[str, Any]]:
+    """Turn a vague or natural-language user goal into an optimized prompt and tiered GitHub search queries."""
+    api_key = (settings.get("llm_api_key") or "").strip()
+    if not api_key or not (user_query or "").strip():
+        return False, {}
+
+    base_url = _normalize_base_url(settings.get("llm_base_url") or "")
+    model = (settings.get("llm_model") or "deepseek-chat").strip()
+
+    body = {
+        "model": model,
+        "temperature": 0.2,
+        "max_tokens": 420,
+        "messages": [
+            {"role": "system", "content": _SEARCH_PLAN_PROMPT},
+            {"role": "user", "content": "用户原始输入：" + user_query.strip()[:300]},
+        ],
+    }
+
+    try:
+        resp = client.post_json(
+            base_url + "/chat/completions",
+            payload=body,
+            headers={"Authorization": "Bearer " + api_key},
+            timeout=18.0,
+        )
+        if resp.status < 200 or resp.status >= 300:
+            return False, {}
+        data = resp.json()
+        choices = data.get("choices") or []
+        if not choices:
+            return False, {}
+        content = (choices[0].get("message") or {}).get("content") or ""
+        parsed = _extract_json_object(content)
+        if not parsed:
+            return False, {}
+
+        raw_queries = parsed.get("queries")
+        queries = (
+            [str(q).replace('"', "").strip() for q in raw_queries if str(q).strip()][:3]
+            if isinstance(raw_queries, list)
+            else []
+        )
+        if not queries:
+            return False, {}
+
+        raw_kws = parsed.get("keywords")
+        keywords = (
+            [str(k).strip() for k in raw_kws if str(k).strip()][:8]
+            if isinstance(raw_kws, list)
+            else []
+        )
+        raw_refs = parsed.get("suggested_refinements")
+        refinements = (
+            [str(r).strip()[:16] for r in raw_refs if str(r).strip()][:3]
+            if isinstance(raw_refs, list)
+            else []
+        )
+        intent_sum = str(parsed.get("intent_summary") or user_query.strip()[:35]).strip()[:50]
+        opt_prompt = str(parsed.get("optimized_prompt") or intent_sum).strip()[:90]
+        return True, {
+            "optimized_prompt": opt_prompt,
+            "intent_summary": intent_sum,
+            "queries": queries,
+            "keywords": keywords,
+            "language_hint": str(parsed.get("language_hint") or "").strip()[:30],
+            "suggested_refinements": refinements,
+        }
+    except Exception:
+        return False, {}
+
+
+_SEARCH_RERANK_PROMPT = (
+    "你是资深开源选型架构师。用户给出了明确需求，请对候选 GitHub 仓库逐一评估贴合度与工程价值，"
+    "严格返回一个 JSON 对象（不要输出其他文字）：\n"
+    '{"results": [{"index": 0, "relevance": 88, "summary_zh": "一句话中文概括项目定位(<=45字)", '
+    '"match_reason": "具体说明它为什么满足用户的需求、亮点或适用场景(<=65字)", '
+    '"fit_tag": "从 最贴合/高活跃/轻量易用/全功能/早期黑马 中选1个"}]}\n'
+    "规则：\n"
+    "1. relevance 为 0~100 整数：完全偏题/只是名字碰瓷的给 0~30；勉强相关给 35~60；直接解决痛点给 70~100。\n"
+    "2. 如果是 awesome 合集、纯文档列表、面试题或刷榜空壳，relevance 给 <=25。\n"
+    "3. 覆盖输入的全部候选 index。"
+)
+
+_VALID_FIT_TAGS = {"最贴合", "高活跃", "轻量易用", "全功能", "早期黑马"}
+
+
+def rerank_search_results_with_ai(
+    client: HttpClient,
+    user_query: str,
+    intent_summary: str,
+    candidates: List[Dict[str, Any]],
+    settings: Dict[str, str],
+) -> Tuple[bool, Dict[int, Dict[str, Any]]]:
+    """Batch-evaluate candidate repos against the user's intent via LLM."""
+    api_key = (settings.get("llm_api_key") or "").strip()
+    if not api_key or not candidates:
+        return False, {}
+
+    base_url = _normalize_base_url(settings.get("llm_base_url") or "")
+    model = (settings.get("llm_model") or "deepseek-chat").strip()
+
+    lines: List[str] = []
+    for idx, c in enumerate(candidates[:15]):
+        topics = ", ".join((c.get("topics") or [])[:5])
+        lines.append(
+            "[{idx}] {name} | Lang:{lang} | ★{stars} | Updated:{upd} | Topics:{topics}\nDesc: {desc}".format(
+                idx=idx,
+                name=c.get("full_name", ""),
+                lang=c.get("language") or "Unknown",
+                stars=int(c.get("stars") or 0),
+                upd=(c.get("pushed_at") or "")[:10],
+                topics=topics or "none",
+                desc=str(c.get("description") or c.get("ai_summary") or "")[:200],
+            )
+        )
+
+    user_payload = "用户需求：{q}\n需求概括：{s}\n\n候选仓库列表：\n{items}".format(
+        q=user_query.strip()[:300],
+        s=(intent_summary or user_query).strip()[:80],
+        items="\n".join(lines),
+    )
+
+    body = {
+        "model": model,
+        "temperature": 0.15,
+        "max_tokens": 1400,
+        "messages": [
+            {"role": "system", "content": _SEARCH_RERANK_PROMPT},
+            {"role": "user", "content": user_payload},
+        ],
+    }
+
+    try:
+        resp = client.post_json(
+            base_url + "/chat/completions",
+            payload=body,
+            headers={"Authorization": "Bearer " + api_key},
+            timeout=28.0,
+        )
+        if resp.status < 200 or resp.status >= 300:
+            return False, {}
+        data = resp.json()
+        choices = data.get("choices") or []
+        if not choices:
+            return False, {}
+        content = (choices[0].get("message") or {}).get("content") or ""
+        parsed = _extract_json_object(content)
+        if not parsed or not isinstance(parsed.get("results"), list):
+            return False, {}
+
+        out: Dict[int, Dict[str, Any]] = {}
+        for item in parsed["results"]:
+            if not isinstance(item, dict):
+                continue
+            try:
+                idx = int(item.get("index"))
+                rel = max(0, min(100, int(round(float(item.get("relevance", 50))))))
+            except Exception:
+                continue
+            fit_tag = str(item.get("fit_tag") or "").strip()
+            if fit_tag not in _VALID_FIT_TAGS:
+                fit_tag = "最贴合" if rel >= 80 else ""
+            out[idx] = {
+                "relevance": rel,
+                "summary_zh": str(item.get("summary_zh") or "").strip()[:80],
+                "match_reason": str(item.get("match_reason") or "").strip()[:110],
+                "fit_tag": fit_tag,
+            }
+        return (len(out) > 0), out
+    except Exception:
+        return False, {}

@@ -19,7 +19,7 @@ from tikhub.ai_client import (
     translate_repo_with_deepseek,
 )
 from tikhub.db import Database
-from tikhub.enrichment import fetch_readme_raw
+from tikhub.enrichment import extract_readme_images, fetch_readme_raw
 from tikhub.http_client import HttpClient
 from tikhub.pipeline import RefreshManager, seed_demo_repos
 from tikhub.recommender import (
@@ -27,6 +27,7 @@ from tikhub.recommender import (
     record_interaction_and_update,
     sync_cold_start_from_github,
 )
+from tikhub.search import search_repos_by_intent
 
 
 class TikHubApp:
@@ -47,6 +48,31 @@ def _mask_secret(val: str) -> str:
     if len(s) <= 8:
         return "*" * len(s)
     return s[:4] + "..." + s[-4:]
+
+
+def _clean_readme_excerpt(raw_md: str, max_len: int = 700) -> str:
+    """Strip markdown image/badge lines and HTML tags into a compact readable excerpt."""
+    if not raw_md:
+        return ""
+    lines: List[str] = []
+    for line in raw_md.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s.startswith(("![", "[![", "<img", "<a ", "<p ", "</p", "<div", "</div", "---", "===")):
+            continue
+        cleaned = re.sub(r"<[^>]+>", " ", s)
+        cleaned = re.sub(r"!\[[^\]]*\]\([^)]+\)", "", cleaned)
+        cleaned = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", cleaned)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        if len(cleaned) >= 4:
+            lines.append(cleaned)
+        if sum(len(x) + 1 for x in lines) >= max_len + 120:
+            break
+    joined = "\n".join(lines).strip()
+    if len(joined) > max_len:
+        joined = joined[:max_len].rstrip() + "…"
+    return joined
 
 
 def make_handler(app: TikHubApp) -> type:
@@ -243,6 +269,46 @@ def make_handler(app: TikHubApp) -> type:
                         "items": items,
                         "categories": categories,
                         "total": sum(c["count"] for c in categories),
+                    },
+                )
+                return
+
+            m_detail = re.match(r"^/api/repos/(\d+)/detail$", path)
+            if m_detail:
+                repo_id = int(m_detail.group(1))
+                repo = app.db.get_repo_by_id(repo_id)
+                if not repo:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "repo_not_found"})
+                    return
+                settings = app.db.get_settings()
+                app.http_client.set_proxy(settings.get("proxy_url", ""))
+                readme_text = fetch_readme_raw(
+                    app.http_client,
+                    repo["full_name"],
+                    default_branch=repo.get("default_branch") or "main",
+                )
+                existing_imgs = repo.get("preview_images") or []
+                only_og = not existing_imgs or all("opengraph.githubassets.com" in u for u in existing_imgs)
+                if only_og and readme_text:
+                    imgs = extract_readme_images(
+                        readme_text,
+                        repo["full_name"],
+                        default_branch=repo.get("default_branch") or "main",
+                    )
+                    if imgs:
+                        updated = app.db.update_repo_preview_images(repo_id, imgs)
+                        if updated:
+                            repo = updated
+                clean_repo = dict(repo)
+                clean_repo.pop("feature_vec", None)
+                clean_repo.pop("embedding", None)
+                clean_repo["is_saved"] = repo_id in app.db.get_saved_repo_ids()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "ok": True,
+                        "repo": clean_repo,
+                        "readme_excerpt": _clean_readme_excerpt(readme_text),
                     },
                 )
                 return
@@ -525,6 +591,27 @@ def make_handler(app: TikHubApp) -> type:
                     HTTPStatus.OK,
                     {"ok": True, "cached": False, "repo": clean_updated},
                 )
+                return
+
+            if path == "/api/search":
+                query_text = str(body.get("query") or "").strip()
+                if not query_text:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"ok": False, "message": "请输入你想找的项目或需求描述"},
+                    )
+                    return
+                sort_mode = str(body.get("sort") or "quality").strip()
+                settings = app.db.get_settings()
+                app.http_client.set_proxy(settings.get("proxy_url", ""))
+                result = search_repos_by_intent(
+                    app.db,
+                    app.http_client,
+                    query=query_text[:300],
+                    settings=settings,
+                    sort=sort_mode,
+                )
+                self._send_json(HTTPStatus.OK, result)
                 return
 
             if path == "/api/interact":

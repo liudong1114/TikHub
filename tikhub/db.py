@@ -409,6 +409,19 @@ class Database:
             )
         return self.get_repo_by_id(repo_id)
 
+    def update_repo_preview_images(
+        self,
+        repo_id: int,
+        preview_images: List[str],
+    ) -> Optional[Dict[str, Any]]:
+        """Persist extracted README preview image URLs for a repo."""
+        with self.write_conn() as conn:
+            conn.execute(
+                "UPDATE repos SET preview_images_json = ? WHERE id = ?",
+                (_json_dumps(preview_images), int(repo_id)),
+            )
+        return self.get_repo_by_id(repo_id)
+
     def get_untranslated_repos(self, limit: int = 20) -> List[Dict[str, Any]]:
         """Return active non-demo repos that have not yet been AI-translated."""
         with self.read_conn() as conn:

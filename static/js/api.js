@@ -110,4 +110,13 @@ export const api = {
   deleteSaved(repoId) {
     return requestJSON(`/api/saved/${repoId}`, { method: "DELETE" });
   },
+  searchRepos(query, sort = "quality") {
+    return requestJSON("/api/search", {
+      method: "POST",
+      body: JSON.stringify({ query, sort }),
+    });
+  },
+  getRepoDetail(repoId) {
+    return requestJSON(`/api/repos/${repoId}/detail`);
+  },
 };

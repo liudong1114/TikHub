@@ -28,6 +28,7 @@ export class FeedController {
     this.onTriggerRefresh = opts.onTriggerRefresh;
     this.onOpenLightbox = opts.onOpenLightbox;
     this.onOpenTranslation = opts.onOpenTranslation;
+    this.onSavedStateChanged = opts.onSavedStateChanged;
 
     this.items = [];
     this.currentIndex = -1;
@@ -35,6 +36,9 @@ export class FeedController {
     this.loading = false;
     this.poolExhausted = false;
     this.activeChannel = "all";
+    this._channelStates = {};
+    this._loadToken = 0;
+    this._prefetchingFeed = false;
     this.autoTranslate = true;
     this.hasLlmKey = false;
     this._prefetchingIds = new Set();
@@ -121,6 +125,8 @@ export class FeedController {
       "wheel",
       (e) => {
         if (!this.feedViewEl.classList.contains("active")) return;
+        const searchPanel = document.getElementById("search-results-panel");
+        if (searchPanel && !searchPanel.classList.contains("hidden")) return;
         const settingsModal = document.getElementById("settings-modal");
         const translateModal = document.getElementById("translate-modal");
         const lightboxModal = document.getElementById("lightbox-modal");
@@ -305,9 +311,55 @@ export class FeedController {
     }
   }
 
+  _saveCurrentChannelState() {
+    if (this.items.length > 0 && this.currentIndex >= 0) {
+      this._channelStates[this.activeChannel] = {
+        items: this.items,
+        currentIndex: this.currentIndex,
+        mediaIndex: this.mediaIndex,
+        poolExhausted: this.poolExhausted,
+      };
+    } else {
+      delete this._channelStates[this.activeChannel];
+    }
+  }
+
+  _forEachOtherChannelState(fn) {
+    for (const [ch, state] of Object.entries(this._channelStates)) {
+      if (ch === this.activeChannel || !state || !Array.isArray(state.items)) continue;
+      fn(ch, state);
+    }
+  }
+
+  _syncSavedState(repoId, isSaved) {
+    const idx = this.items.findIndex((r) => r.id === repoId);
+    if (idx >= 0) {
+      this.items[idx] = { ...this.items[idx], is_saved: isSaved };
+    }
+    this._forEachOtherChannelState((_, state) => {
+      const otherIdx = state.items.findIndex((r) => r.id === repoId);
+      if (otherIdx >= 0) {
+        state.items[otherIdx] = { ...state.items[otherIdx], is_saved: isSaved };
+      }
+    });
+  }
+
+  clearAllChannelCaches() {
+    this._channelStates = {};
+  }
+
+  async reloadAll() {
+    this.clearAllChannelCaches();
+    await this.loadInitial(true);
+  }
+
   async setChannel(channel) {
     const nextCh = channel || "all";
     if (nextCh === this.activeChannel && this.items.length > 0) return;
+
+    this.flushCurrentDwell();
+    this._saveCurrentChannelState();
+
     this.activeChannel = nextCh;
     const bar = document.getElementById("channel-bar");
     if (bar) {
@@ -315,6 +367,20 @@ export class FeedController {
         p.classList.toggle("active", (p.dataset.channel || "all") === nextCh);
       });
     }
+
+    const cached = this._channelStates[nextCh];
+    if (cached && Array.isArray(cached.items) && cached.items.length > 0) {
+      this._loadToken += 1;
+      this.loading = false;
+      this.items = cached.items;
+      this.currentIndex = Math.max(0, Math.min(cached.currentIndex, cached.items.length - 1));
+      this.mediaIndex = cached.mediaIndex || 0;
+      this.poolExhausted = Boolean(cached.poolExhausted);
+      this.render("none");
+      this._prefetchIfNeeded();
+      return;
+    }
+
     await this.loadInitial(true);
   }
 
@@ -432,6 +498,12 @@ export class FeedController {
     if (idx >= 0) {
       this.items[idx] = { ...this.items[idx], ...updatedRepo };
     }
+    this._forEachOtherChannelState((_, state) => {
+      const otherIdx = state.items.findIndex((r) => r.id === updatedRepo.id);
+      if (otherIdx >= 0) {
+        state.items[otherIdx] = { ...state.items[otherIdx], ...updatedRepo };
+      }
+    });
     const cur = this.currentItem();
     if (cur && cur.id === updatedRepo.id) {
       const card = this._activeCardEl();
@@ -456,15 +528,16 @@ export class FeedController {
     }
   }
 
-  syncUnsaved(repoId) {
-    const idx = this.items.findIndex((r) => r.id === repoId);
-    if (idx >= 0) {
-      this.items[idx] = { ...this.items[idx], is_saved: false };
-    }
+  syncSavedState(repoId, isSaved) {
+    this._syncSavedState(repoId, Boolean(isSaved));
     const cur = this.currentItem();
     if (cur && cur.id === repoId) {
       this._updateActionButtons();
     }
+  }
+
+  syncUnsaved(repoId) {
+    this.syncSavedState(repoId, false);
   }
 
   async translateCurrent(openModal = true) {
@@ -543,16 +616,19 @@ export class FeedController {
   }
 
   async loadInitial(resetQueue = false) {
-    if (this.loading) return;
+    const reqToken = ++this._loadToken;
+    const reqChannel = this.activeChannel;
     this.loading = true;
     if (resetQueue) {
       this.flushCurrentDwell();
       this.items = [];
       this.currentIndex = -1;
+      this.mediaIndex = 0;
     }
     try {
       const excludeIds = this.items.map((r) => r.id);
-      const data = await api.getFeed(15, excludeIds, this.activeChannel);
+      const data = await api.getFeed(15, excludeIds, reqChannel);
+      if (reqToken !== this._loadToken || reqChannel !== this.activeChannel) return;
       this.poolExhausted = Boolean(data.meta && data.meta.pool_exhausted);
       if (Array.isArray(data.items) && data.items.length > 0) {
         this.items.push(...data.items);
@@ -563,31 +639,40 @@ export class FeedController {
       if (data.counts && this.onCountsChanged) {
         this.onCountsChanged(data.counts);
       }
+      this._saveCurrentChannelState();
       this.render("none");
     } catch (err) {
-      this.onToast(`加载推荐流失败：${err.message}`);
+      if (reqToken === this._loadToken) {
+        this.onToast(`加载推荐流失败：${err.message}`);
+      }
     } finally {
-      this.loading = false;
+      if (reqToken === this._loadToken) {
+        this.loading = false;
+      }
     }
   }
 
   async _prefetchIfNeeded() {
-    if (this.loading) return;
+    if (this.loading || this._prefetchingFeed) return;
     if (this.items.length - this.currentIndex <= 4) {
-      this.loading = true;
+      const reqToken = this._loadToken;
+      const reqChannel = this.activeChannel;
+      this._prefetchingFeed = true;
       try {
         const excludeIds = this.items.map((r) => r.id);
-        const data = await api.getFeed(12, excludeIds, this.activeChannel);
+        const data = await api.getFeed(12, excludeIds, reqChannel);
+        if (reqToken !== this._loadToken || reqChannel !== this.activeChannel) return;
         if (Array.isArray(data.items) && data.items.length > 0) {
-          const existingSet = new Set(excludeIds);
+          const existingSet = new Set(this.items.map((r) => r.id));
           const fresh = data.items.filter((it) => !existingSet.has(it.id));
           this.items.push(...fresh);
+          this._saveCurrentChannelState();
           this._updateNavButtons();
         }
       } catch (_) {
         // Silent prefetch failure
       } finally {
-        this.loading = false;
+        this._prefetchingFeed = false;
       }
     }
   }
@@ -629,7 +714,8 @@ export class FeedController {
     const eventType = nextSaved ? "save" : "unsave";
     try {
       const res = await api.interact(repo.id, eventType, 0);
-      repo.is_saved = nextSaved;
+      this._syncSavedState(repo.id, nextSaved);
+      if (this.onSavedStateChanged) this.onSavedStateChanged(repo.id, nextSaved);
       if (res.github_starred) {
         this.onToast("已收藏进灵感库，并同步 GitHub Star ★");
       } else if (res.github_star_error) {
@@ -653,7 +739,8 @@ export class FeedController {
     try {
       const res = await api.interact(repo.id, "github_star", 0);
       if (res.github_starred) {
-        repo.is_saved = true;
+        this._syncSavedState(repo.id, true);
+        if (this.onSavedStateChanged) this.onSavedStateChanged(repo.id, true);
         this.onToast(`已在 GitHub 点 Star ★ 并加入灵感库`);
         this._updateActionButtons();
         const health = await api.health();
@@ -680,6 +767,19 @@ export class FeedController {
       if (this.currentIndex >= this.items.length) {
         this.currentIndex = this.items.length - 1;
       }
+      this._forEachOtherChannelState((ch, state) => {
+        const i = state.items.findIndex((r) => r.id === repo.id);
+        if (i >= 0) {
+          state.items.splice(i, 1);
+          if (state.items.length === 0) {
+            delete this._channelStates[ch];
+          } else if (i < state.currentIndex) {
+            state.currentIndex -= 1;
+          } else if (state.currentIndex >= state.items.length) {
+            state.currentIndex = state.items.length - 1;
+          }
+        }
+      });
       this.mediaIndex = 0;
       if (this.items.length === 0) {
         await this.loadInitial(false);
@@ -1014,7 +1114,7 @@ export class FeedController {
       try {
         await api.seedDemo();
         this.onToast("已加载 10 张演示卡片");
-        await this.loadInitial(true);
+        await this.reloadAll();
       } catch (err) {
         this.onToast(`加载演示失败：${err.message}`);
       }

@@ -58,6 +58,24 @@
     <main class="main-stage">
       <!-- Discovery Feed View -->
       <section id="view-feed" class="view-section active">
+        <div class="intent-search-wrap">
+          <form class="intent-search-form" id="intent-search-form">
+            <svg class="intent-search-icon sf-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="8" />
+              <line x1="21" y1="21" x2="16.65" y2="16.65" />
+            </svg>
+            <input
+              type="search"
+              id="intent-search-input"
+              class="intent-search-input"
+              placeholder="随便描述你想做什么（支持模糊搜索，AI 自动理解并优化检索词）… (按 / 聚焦)"
+              autocomplete="off"
+            />
+            <button type="button" id="intent-search-clear" class="intent-clear-btn hidden" aria-label="清空搜索">✕</button>
+            <button type="submit" id="intent-search-submit" class="btn btn-primary intent-search-btn">找项目</button>
+          </form>
+        </div>
+
         <div class="channel-bar" id="channel-bar" role="tablist" aria-label="频道筛选">
           <button class="channel-pill active" data-channel="all">全部推荐</button>
           <button class="channel-pill" data-channel="early_gem">早期黑马</button>
@@ -88,6 +106,7 @@
 
         <footer class="shortcut-hint hide-mobile">
           <span><kbd>↑</kbd><kbd>↓</kbd> 切换</span>
+          <span><kbd>/</kbd> 找项目</span>
           <span><kbd>T</kbd> 翻译解读</span>
           <span><kbd>S</kbd> 收藏</span>
           <span><kbd>X</kbd> 不感兴趣</span>
@@ -95,6 +114,8 @@
           <span class="hint-divider">·</span>
           <span id="feed-progress-indicator"></span>
         </footer>
+
+        <div id="search-results-panel" class="search-results-panel hidden"></div>
       </section>
 
       <!-- Saved Inspiration Gallery View -->
