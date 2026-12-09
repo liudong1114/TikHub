@@ -36,6 +36,10 @@ class HttpClient:
         self._lock = threading.Lock()
         self.github_rate_remaining: Optional[int] = None
         self.github_rate_reset: Optional[int] = None
+        self.github_core_remaining: Optional[int] = None
+        self.github_core_reset: Optional[int] = None
+        self.github_search_remaining: Optional[int] = None
+        self.github_search_reset: Optional[int] = None
 
     def _build_opener(self, proxy_url: str) -> urllib.request.OpenerDirector:
         handlers = [urllib.request.HTTPSHandler(context=self._ssl_ctx)]
@@ -88,12 +92,21 @@ class HttpClient:
             return
         rem = headers.get("x-ratelimit-remaining")
         rst = headers.get("x-ratelimit-reset")
+        is_search = "/search/" in url
         if rem is not None or rst is not None:
             with self._lock:
-                if rem is not None and rem.isdigit():
-                    self.github_rate_remaining = int(rem)
-                if rst is not None and rst.isdigit():
-                    self.github_rate_reset = int(rst)
+                if is_search:
+                    if rem is not None and rem.isdigit():
+                        self.github_search_remaining = int(rem)
+                    if rst is not None and rst.isdigit():
+                        self.github_search_reset = int(rst)
+                else:
+                    if rem is not None and rem.isdigit():
+                        self.github_core_remaining = int(rem)
+                        self.github_rate_remaining = int(rem)
+                    if rst is not None and rst.isdigit():
+                        self.github_core_reset = int(rst)
+                        self.github_rate_reset = int(rst)
 
     def get_text(
         self,

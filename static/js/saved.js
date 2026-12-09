@@ -23,6 +23,7 @@ export class SavedController {
     this.onOpenTranslation = opts.onOpenTranslation;
     this.onOpenSettings = opts.onOpenSettings;
     this.onItemRemoved = opts.onItemRemoved;
+    this.onItemTranslated = opts.onItemTranslated;
 
     this.activeCategory = "全部";
     this.query = "";
@@ -138,6 +139,7 @@ export class SavedController {
           if (res.repo) {
             const idx = this.items.findIndex((r) => r.id === id);
             if (idx >= 0) this.items[idx] = { ...this.items[idx], ...res.repo };
+            if (this.onItemTranslated) this.onItemTranslated(res.repo);
           }
           btn.textContent = "中文解读";
           if (this.onOpenTranslation) {

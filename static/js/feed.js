@@ -35,8 +35,11 @@ export class FeedController {
     this.mediaIndex = 0;
     this.loading = false;
     this.poolExhausted = false;
+    this.totalActive = 0;
     this.activeChannel = "all";
     this._channelStates = {};
+    this._seenIds = new Set();
+    this._impressedIds = new Set();
     this._loadToken = 0;
     this._prefetchingFeed = false;
     this.autoTranslate = true;
@@ -318,6 +321,7 @@ export class FeedController {
         currentIndex: this.currentIndex,
         mediaIndex: this.mediaIndex,
         poolExhausted: this.poolExhausted,
+        totalActive: this.totalActive,
       };
     } else {
       delete this._channelStates[this.activeChannel];
@@ -348,8 +352,12 @@ export class FeedController {
     this._channelStates = {};
   }
 
-  async reloadAll() {
+  async reloadAll(clearSeenMemory = false) {
     this.clearAllChannelCaches();
+    if (clearSeenMemory) {
+      this._seenIds.clear();
+      this._impressedIds.clear();
+    }
     await this.loadInitial(true);
   }
 
@@ -372,10 +380,14 @@ export class FeedController {
     if (cached && Array.isArray(cached.items) && cached.items.length > 0) {
       this._loadToken += 1;
       this.loading = false;
-      this.items = cached.items;
-      this.currentIndex = Math.max(0, Math.min(cached.currentIndex, cached.items.length - 1));
+      const curIdx = Math.max(0, Math.min(cached.currentIndex, cached.items.length - 1));
+      const historyPart = cached.items.slice(0, curIdx + 1);
+      const unseenUpcoming = cached.items.slice(curIdx + 1).filter((it) => !this._seenIds.has(it.id));
+      this.items = [...historyPart, ...unseenUpcoming];
+      this.currentIndex = curIdx;
       this.mediaIndex = cached.mediaIndex || 0;
       this.poolExhausted = Boolean(cached.poolExhausted);
+      this.totalActive = Number(cached.totalActive || 0);
       this.render("none");
       this._prefetchIfNeeded();
       return;
@@ -583,6 +595,15 @@ export class FeedController {
     }
   }
 
+  _markImpressed(repoId) {
+    if (!repoId) return;
+    this._seenIds.add(repoId);
+    if (!this._impressedIds.has(repoId)) {
+      this._impressedIds.add(repoId);
+      api.interact(repoId, "impression", 0).catch(() => {});
+    }
+  }
+
   _startDwell(repoId) {
     this.activeRepoId = repoId;
     this.dwellAccumMs = 0;
@@ -602,7 +623,7 @@ export class FeedController {
     }
   }
 
-  flushCurrentDwell() {
+  flushCurrentDwell(useBeacon = false) {
     if (!this.activeRepoId) return;
     this._pauseDwell();
     const repoId = this.activeRepoId;
@@ -611,6 +632,11 @@ export class FeedController {
     this.dwellAccumMs = 0;
     this.dwellResumeTs = 0;
     if (ms >= 150) {
+      if (useBeacon && typeof navigator !== "undefined" && typeof navigator.sendBeacon === "function") {
+        const payload = JSON.stringify({ repo_id: repoId, event_type: "dwell", watch_ms: ms, meta: {} });
+        navigator.sendBeacon("/api/interact", new Blob([payload], { type: "application/json" }));
+        return;
+      }
       api.interact(repoId, "dwell", ms).catch(() => {});
     }
   }
@@ -626,13 +652,15 @@ export class FeedController {
       this.mediaIndex = 0;
     }
     try {
-      const excludeIds = this.items.map((r) => r.id);
+      const excludeIds = [...new Set([...this.items.map((r) => r.id), ...this._seenIds])];
       const data = await api.getFeed(15, excludeIds, reqChannel);
       if (reqToken !== this._loadToken || reqChannel !== this.activeChannel) return;
       this.poolExhausted = Boolean(data.meta && data.meta.pool_exhausted);
+      this.totalActive = Number((data.meta && data.meta.total_active) || 0);
       if (Array.isArray(data.items) && data.items.length > 0) {
-        this.items.push(...data.items);
-        if (this.currentIndex === -1) {
+        const fresh = data.items.filter((it) => !this._seenIds.has(it.id));
+        this.items.push(...fresh);
+        if (this.currentIndex === -1 && this.items.length > 0) {
           this.currentIndex = 0;
         }
       }
@@ -659,12 +687,14 @@ export class FeedController {
       const reqChannel = this.activeChannel;
       this._prefetchingFeed = true;
       try {
-        const excludeIds = this.items.map((r) => r.id);
+        const excludeIds = [...new Set([...this.items.map((r) => r.id), ...this._seenIds])];
         const data = await api.getFeed(12, excludeIds, reqChannel);
         if (reqToken !== this._loadToken || reqChannel !== this.activeChannel) return;
+        this.poolExhausted = Boolean(data.meta && data.meta.pool_exhausted);
+        this.totalActive = Number((data.meta && data.meta.total_active) || this.totalActive);
         if (Array.isArray(data.items) && data.items.length > 0) {
           const existingSet = new Set(this.items.map((r) => r.id));
-          const fresh = data.items.filter((it) => !existingSet.has(it.id));
+          const fresh = data.items.filter((it) => !existingSet.has(it.id) && !this._seenIds.has(it.id));
           this.items.push(...fresh);
           this._saveCurrentChannelState();
           this._updateNavButtons();
@@ -686,7 +716,12 @@ export class FeedController {
     if (this.items.length === 0) return;
     if (this.currentIndex + 1 >= this.items.length) {
       this._bounce("bottom");
-      this.onToast("已经到底啦，点右上角「刷新」补充新项目");
+      if (!this.poolExhausted) {
+        this._prefetchIfNeeded();
+        this.onToast("正在加载更多未看项目…");
+      } else {
+        this.onToast("当前未看项目已全部刷完，点右上角「刷新」抓取新项目");
+      }
       return;
     }
     this.flushCurrentDwell();
@@ -847,6 +882,7 @@ export class FeedController {
       return;
     }
 
+    this._markImpressed(repo.id);
     this._startDwell(repo.id);
 
     const images = Array.isArray(repo.preview_images) && repo.preview_images.length > 0
@@ -1076,6 +1112,39 @@ export class FeedController {
   }
 
   _renderEmptyState(errorMsg = "") {
+    if (!errorMsg && this.poolExhausted && this.totalActive > 0) {
+      const isSubChannel = Boolean(this.activeChannel && this.activeChannel !== "all");
+      const activePill = isSubChannel
+        ? document.querySelector(`.channel-pill[data-channel="${this.activeChannel}"]`)
+        : null;
+      const label = activePill ? activePill.textContent : this.activeChannel;
+      this.stageEl.innerHTML = `
+        <div class="empty-card">
+          <div class="empty-icon">✓</div>
+          <h2>${isSubChannel ? `「${escapeHtml(label)}」频道已全部刷完` : "当前推荐池已全部刷完"}</h2>
+          <p>看过的项目不会再重复推给你。你可以点击「抓取新项目」补充新鲜开源工程，或重置已刷记录再看一遍。</p>
+          <div class="empty-actions">
+            <button class="btn btn-primary" id="empty-refresh-btn">↻ 抓取新项目</button>
+            ${isSubChannel ? `<button class="btn btn-outline" id="empty-back-all-btn">返回「全部推荐」</button>` : ""}
+            <button class="btn btn-outline" id="empty-reset-seen-btn">重置已刷记录</button>
+          </div>
+        </div>
+      `;
+      document.getElementById("empty-refresh-btn").addEventListener("click", () => this.onTriggerRefresh());
+      const backAllBtn = document.getElementById("empty-back-all-btn");
+      if (backAllBtn) backAllBtn.addEventListener("click", () => this.setChannel("all"));
+      document.getElementById("empty-reset-seen-btn").addEventListener("click", async () => {
+        try {
+          await api.resetSeen();
+          this.onToast("已重置已刷记录，可以重新浏览全部工程");
+          await this.reloadAll(true);
+        } catch (err) {
+          this.onToast(`重置失败：${err.message}`);
+        }
+      });
+      return;
+    }
+
     if (!errorMsg && this.activeChannel && this.activeChannel !== "all") {
       const activePill = document.querySelector(`.channel-pill[data-channel="${this.activeChannel}"]`);
       const label = activePill ? activePill.textContent : this.activeChannel;
@@ -1114,7 +1183,7 @@ export class FeedController {
       try {
         await api.seedDemo();
         this.onToast("已加载 10 张演示卡片");
-        await this.reloadAll();
+        await this.reloadAll(true);
       } catch (err) {
         this.onToast(`加载演示失败：${err.message}`);
       }

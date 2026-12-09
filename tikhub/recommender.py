@@ -202,7 +202,7 @@ def _compute_interaction_delta(event_type: str, watch_ms: int) -> Tuple[str, flo
     if event_type == "save":
         return "save", 0.35
     if event_type == "unsave":
-        return "unsave", -0.15
+        return "unsave", -0.35
     if event_type in ("open_repo", "open_demo"):
         return event_type, 0.22
     if event_type == "media_interact":
@@ -223,6 +223,12 @@ def _compute_interaction_delta(event_type: str, watch_ms: int) -> Tuple[str, flo
     return event_type, 0.0
 
 
+def _is_search_only_repo(repo: Dict[str, Any]) -> bool:
+    """Return True if this repo only entered SQLite via an ad-hoc intent search."""
+    sources = repo.get("sources") or []
+    return bool(sources) and all(str(s).strip() == "intent_search" for s in sources)
+
+
 def record_interaction_and_update(
     db: Database,
     repo_id: int,
@@ -236,6 +242,9 @@ def record_interaction_and_update(
         return {"ok": False, "error": "repo_not_found"}
 
     eff_event, delta = _compute_interaction_delta(event_type, watch_ms)
+    # Ad-hoc search saves shouldn't hijack the Discovery Feed interest profile
+    if meta and meta.get("source") == "search" and abs(delta) > 1e-6:
+        delta = round(delta * 0.30, 4)
     capped_ms = min(120000, max(0, int(watch_ms or 0)))
     db.log_interaction(repo_id, eff_event, watch_ms=capped_ms, meta=meta)
 
@@ -337,7 +346,10 @@ def get_ranked_feed(
     counts = db.count_repos()
     # Prefer real scraped repos once available; show demo only when no real active repos exist
     include_demo = counts["real_active"] == 0
-    all_candidates = db.get_active_repos(include_demo=include_demo)
+    all_candidates = [
+        r for r in db.get_active_repos(include_demo=include_demo)
+        if not _is_search_only_repo(r)
+    ]
 
     clean_channel = (channel or "all").strip()
     if clean_channel and clean_channel != "all":
@@ -354,24 +366,26 @@ def get_ranked_feed(
         and r["id"] not in seen_ids
     ]
 
-    pool_exhausted = False
-    if not fresh_pool and all_candidates:
-        # Fallback: allow unseen-this-session repos (not dismissed, not in exclude_ids) if pool was finished
-        recycled = [
-            r for r in all_candidates
-            if r["id"] not in dismissed_ids and r["id"] not in exclude_ids
-        ]
-        if recycled:
-            fresh_pool = recycled
-            pool_exhausted = True
-
-    if not fresh_pool:
-        return [], {"pool_exhausted": True, "total_active": len(all_candidates)}
-
     sparse_weights: Dict[str, float] = db.get_profile_value("sparse_weights", {}) or {}
     bucket_weights: Dict[str, float] = db.get_profile_value("bucket_weights", {}) or {}
     dense_centroid = db.get_profile_value("dense_centroid", None)
     has_profile = any(abs(v) > 0.02 for v in sparse_weights.values())
+
+    if not fresh_pool:
+        return [], {
+            "pool_exhausted": bool(all_candidates),
+            "has_profile": has_profile,
+            "total_active": len(all_candidates),
+            "unseen_remaining": 0,
+        }
+
+    pool_exhausted = False
+    total_signal = sum(abs(v) for v in sparse_weights.values())
+    profile_confidence = min(1.0, total_signal / 14.0) if has_profile else 0.0
+    w_interest = 0.44 * profile_confidence
+    w_surge = 0.62 - 0.34 * profile_confidence
+    w_quality = 0.30 - 0.14 * profile_confidence
+    w_bucket = 0.08 + 0.04 * profile_confidence
 
     scored_items: List[Dict[str, Any]] = []
     for repo in fresh_pool:
@@ -387,15 +401,12 @@ def get_ranked_feed(
         b_weight = float(bucket_weights.get(repo.get("bucket") or "early_gem", 1.0))
         bucket_boost = max(0.0, min(1.0, (b_weight - 0.4) / 1.6))
 
-        if has_profile:
-            final_score = (
-                0.48 * interest_score
-                + 0.28 * surge_score
-                + 0.14 * quality_score
-                + 0.10 * bucket_boost
-            )
-        else:
-            final_score = 0.62 * surge_score + 0.30 * quality_score + 0.08 * bucket_boost
+        final_score = (
+            w_interest * interest_score
+            + w_surge * surge_score
+            + w_quality * quality_score
+            + w_bucket * bucket_boost
+        )
 
         matched_label = _best_matched_label(repo, sparse_weights) if has_profile else ""
         scored_items.append(
@@ -412,6 +423,7 @@ def get_ranked_feed(
     remaining = sorted(scored_items, key=lambda x: x["final_score"], reverse=True)
     selected: List[Dict[str, Any]] = []
     seen_cats: Counter = Counter()
+    seen_topics: Counter = Counter()
     last_cat = ""
     last_owner = ""
     recent_buckets: List[str] = []
@@ -427,6 +439,11 @@ def get_ranked_feed(
             cat = str(repo.get("ai_category") or "")
             owner = str(repo.get("full_name", "").split("/")[0]).lower()
             bucket = str(repo.get("bucket") or "")
+            item_topics = {
+                str(t).strip().lower()
+                for t in list(repo.get("topics") or []) + list(repo.get("ai_tags") or [])
+                if str(t).strip()
+            }
 
             if is_explore_slot:
                 # Exploration favors high surge/quality in underrepresented categories or novel directions
@@ -439,8 +456,14 @@ def get_ranked_feed(
             else:
                 adj = item["final_score"]
 
-            if cat and cat == last_cat:
-                adj -= 0.18
+            if cat:
+                if cat == last_cat:
+                    adj -= 0.18
+                adj -= min(0.20, 0.05 * seen_cats[cat])
+            if item_topics:
+                repeat_hits = sum(1 for t in item_topics if seen_topics[t] > 0)
+                if repeat_hits:
+                    adj -= min(0.16, 0.04 * repeat_hits)
             if owner and owner == last_owner:
                 adj -= 0.30
             if len(recent_buckets) >= 2 and recent_buckets[-1] == bucket and recent_buckets[-2] == bucket:
@@ -457,6 +480,10 @@ def get_ranked_feed(
         bucket = str(repo.get("bucket") or "")
 
         seen_cats[cat] += 1
+        for t in (list(repo.get("topics") or []) + list(repo.get("ai_tags") or []))[:5]:
+            tl = str(t).strip().lower()
+            if tl:
+                seen_topics[tl] += 1
         last_cat = cat
         last_owner = owner
         recent_buckets.append(bucket)
@@ -480,4 +507,5 @@ def get_ranked_feed(
         "pool_exhausted": pool_exhausted,
         "has_profile": has_profile,
         "total_active": len(all_candidates),
+        "unseen_remaining": max(0, len(fresh_pool) - len(selected)),
     }

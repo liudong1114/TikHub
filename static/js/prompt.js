@@ -24,13 +24,11 @@ export function buildAiInstallPrompt(repo) {
   return lines.join("\n");
 }
 
-export async function copyAiInstallPrompt(repo, onToast) {
-  const promptText = buildAiInstallPrompt(repo);
+export async function copyText(text) {
   let copied = false;
-
   try {
     if (navigator.clipboard && navigator.clipboard.writeText) {
-      await navigator.clipboard.writeText(promptText);
+      await navigator.clipboard.writeText(text);
       copied = true;
     }
   } catch (_) {
@@ -40,7 +38,7 @@ export async function copyAiInstallPrompt(repo, onToast) {
   if (!copied) {
     try {
       const ta = document.createElement("textarea");
-      ta.value = promptText;
+      ta.value = text;
       ta.style.position = "fixed";
       ta.style.opacity = "0";
       document.body.appendChild(ta);
@@ -51,6 +49,12 @@ export async function copyAiInstallPrompt(repo, onToast) {
       copied = false;
     }
   }
+  return copied;
+}
+
+export async function copyAiInstallPrompt(repo, onToast) {
+  const promptText = buildAiInstallPrompt(repo);
+  const copied = await copyText(promptText);
 
   if (onToast) {
     onToast(

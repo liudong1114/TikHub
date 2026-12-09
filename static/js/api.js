@@ -82,6 +82,9 @@ export const api = {
   resetSeen() {
     return requestJSON("/api/feed/reset-seen", { method: "POST", body: "{}" });
   },
+  resetProfile() {
+    return requestJSON("/api/profile/reset", { method: "POST", body: "{}" });
+  },
   pruneStorage() {
     return requestJSON("/api/storage/prune", { method: "POST", body: "{}" });
   },

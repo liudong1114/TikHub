@@ -395,6 +395,11 @@ def make_handler(app: TikHubApp) -> type:
                 self._send_json(HTTPStatus.OK, {"ok": True, "cleared": cleared})
                 return
 
+            if path == "/api/profile/reset":
+                app.db.reset_user_profile()
+                self._send_json(HTTPStatus.OK, {"ok": True, "message": "已重置兴趣画像"})
+                return
+
             if path == "/api/storage/prune":
                 res = app.db.prune_storage(
                     max_unsaved_repos=200,

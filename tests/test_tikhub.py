@@ -313,6 +313,43 @@ class TestRecommenderEngine(unittest.TestCase):
         self.assertEqual(summary["starred_sampled"], 3)
         self.assertEqual(summary["top_languages"][0], "Rust")
 
+    def test_seen_repos_never_silently_reappear(self) -> None:
+        self.db.reset_seen_impressions()
+        cards, meta = get_ranked_feed(self.db, limit=10)
+        self.assertEqual(len(cards), 10)
+        self.assertFalse(meta["pool_exhausted"])
+
+        # Immediate 0ms impression permanently marks a repo as seen
+        first_id = cards[0]["id"]
+        saved_id = cards[1]["id"]
+        dismissed_id = cards[2]["id"]
+        record_interaction_and_update(self.db, first_id, "impression", watch_ms=0)
+        self.db.save_repo(saved_id)
+        record_interaction_and_update(self.db, dismissed_id, "dismiss")
+
+        cards_next, _ = get_ranked_feed(self.db, limit=10)
+        next_ids = {c["id"] for c in cards_next}
+        self.assertNotIn(first_id, next_ids)
+        self.assertNotIn(saved_id, next_ids)
+        self.assertNotIn(dismissed_id, next_ids)
+
+        # Mark all remaining repos seen and confirm pool reports exhausted without silent recycling
+        for c in cards[3:]:
+            record_interaction_and_update(self.db, c["id"], "impression", watch_ms=0)
+        cards_empty, meta_empty = get_ranked_feed(self.db, limit=10)
+        self.assertEqual(cards_empty, [])
+        self.assertTrue(meta_empty["pool_exhausted"])
+        self.assertEqual(meta_empty["unseen_remaining"], 0)
+
+        # Resetting seen impressions restores only non-saved, non-dismissed repos
+        self.db.reset_seen_impressions()
+        cards_reset, _ = get_ranked_feed(self.db, limit=10)
+        reset_ids = {c["id"] for c in cards_reset}
+        self.assertEqual(len(reset_ids), 8)
+        self.assertIn(first_id, reset_ids)
+        self.assertNotIn(saved_id, reset_ids)
+        self.assertNotIn(dismissed_id, reset_ids)
+
     def test_heuristic_ai_fallback(self) -> None:
         res = heuristic_analyze_repo(
             {
@@ -799,14 +836,33 @@ class TestIntentSearch(unittest.TestCase):
         self.assertGreaterEqual(res["items"][0]["quality_score"], res["items"][1]["quality_score"])
         self.assertTrue(res["items"][0]["id"] > 0)
 
-        # Verify saved interaction works directly on search result id
+        # Saved interaction works directly on search result id (with damped search profile weight)
         st_save, save_res = self._req(
             "/api/interact",
             method="POST",
-            payload={"repo_id": res["items"][0]["id"], "event_type": "save"},
+            payload={"repo_id": res["items"][0]["id"], "event_type": "save", "meta": {"source": "search"}},
         )
         self.assertEqual(st_save, 200)
         self.assertTrue(save_res["ok"])
+        self.assertAlmostEqual(save_res["delta"], 0.105, places=3)
+
+        # Search-only repos must NOT pollute Discovery Feed or real_active count
+        _, health_after_search = self._req("/api/health")
+        self.assertEqual(health_after_search["counts"]["real_active"], 0)
+        _, feed_after_search = self._req("/api/feed?limit=15")
+        feed_names = [r["full_name"] for r in feed_after_search["items"]]
+        self.assertNotIn("acme/pdf-craft", feed_names)
+        self.assertNotIn("acme/mini-pdf-notes", feed_names)
+
+        # Search-saved repo stays in saved_repos, and /api/profile/reset preserves saved repos while clearing weights
+        self.assertTrue(self.app.db.get_profile_value("sparse_weights"))
+        st_rst, rst_res = self._req("/api/profile/reset", method="POST", payload={})
+        self.assertEqual(st_rst, 200)
+        self.assertTrue(rst_res["ok"])
+        self.assertIsNone(self.app.db.get_profile_value("sparse_weights", None))
+        _, saved_res = self._req("/api/saved")
+        self.assertEqual(len(saved_res["items"]), 1)
+        self.assertEqual(saved_res["items"][0]["full_name"], "acme/pdf-craft")
 
         # Fallback without LLM key still works even with typo/fuzzy input
         self.app.db.update_settings({"llm_api_key": ""})
@@ -852,6 +908,79 @@ class TestIntentSearch(unittest.TestCase):
         # Persisted back to SQLite as well
         saved_repo = self.app.db.get_repo_by_id(rid)
         self.assertIn("demo.gif", saved_repo["preview_images"][0])
+
+    def test_audit_fixes_rate_buckets_case_dedup_search_preserve_and_symmetric_unsave(self) -> None:
+        from tikhub.http_client import HttpClient, HttpResponse
+        from tikhub.search import search_repos_by_intent
+
+        # 1. Separate Core vs Search GitHub rate-limit buckets
+        client = HttpClient()
+        client._update_github_limits(
+            "https://api.github.com/repos/foo/bar",
+            {"x-ratelimit-remaining": "55", "x-ratelimit-reset": "1000"},
+        )
+        client._update_github_limits(
+            "https://api.github.com/search/repositories?q=test",
+            {"x-ratelimit-remaining": "3", "x-ratelimit-reset": "2000"},
+        )
+        self.assertEqual(client.github_core_remaining, 55)
+        self.assertEqual(client.github_rate_remaining, 55)
+        self.assertEqual(client.github_search_remaining, 3)
+
+        # 2. Case-insensitive upsert_repo updates existing row instead of duplicating
+        id1 = self.app.db.upsert_repo(
+            {
+                "full_name": "chaitin/SafeLine",
+                "stars": 13000,
+                "stars_delta_24h": 88,
+                "stars_delta_7d": 510,
+                "latest_release_tag": "v7.2.0",
+                "sources": ["github_trending_daily"],
+            }
+        )
+        id2 = self.app.db.upsert_repo(
+            {
+                "full_name": "Chaitin/safeline",
+                "stars": 13050,
+                "sources": ["hackernews"],
+            }
+        )
+        self.assertEqual(id1, id2)
+        self.assertEqual(len(self.app.db.get_known_repo_states()), 1)
+
+        # 3. Search on existing feed repo preserves surge deltas & release tag
+        def _fake_waf_search(method: str, url: str, headers=None, data=None, timeout=None):
+            if "api.github.com/search/repositories" in url:
+                payload = {
+                    "items": [
+                        {
+                            "full_name": "chaitin/SafeLine",
+                            "html_url": "https://github.com/chaitin/SafeLine",
+                            "description": "Self-hosted WAF",
+                            "language": "Go",
+                            "topics": ["waf", "security"],
+                            "stargazers_count": 13100,
+                            "forks_count": 800,
+                            "size": 900,
+                            "pushed_at": datetime.now(timezone.utc).isoformat(),
+                        }
+                    ]
+                }
+                return HttpResponse(status=200, headers={}, body=json.dumps(payload).encode("utf-8"))
+            return HttpResponse(status=404, headers={}, body=b"")
+
+        client.request = _fake_waf_search
+        search_repos_by_intent(self.app.db, client, "waf", settings={})
+        preserved = self.app.db.get_repo_by_id(id1)
+        self.assertEqual(preserved["stars_delta_24h"], 88)
+        self.assertEqual(preserved["stars_delta_7d"], 510)
+        self.assertEqual(preserved["latest_release_tag"], "v7.2.0")
+
+        # 4. Save (+0.35) + Unsave (-0.35) cancels cleanly to 0
+        record_interaction_and_update(self.app.db, id1, "save")
+        record_interaction_and_update(self.app.db, id1, "unsave")
+        weights = self.app.db.get_profile_value("sparse_weights", {})
+        self.assertTrue(all(abs(v) < 1e-4 for v in weights.values()))
 
 
 if __name__ == "__main__":

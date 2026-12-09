@@ -166,9 +166,20 @@ export class SettingsController {
       try {
         await api.resetSeen();
         this.onToast("已重置已刷记录，可以重新浏览全部工程");
-        if (this.onFeedNeedReload) this.onFeedNeedReload();
+        if (this.onFeedNeedReload) this.onFeedNeedReload(true);
       } catch (err) {
         this.onToast(`重置失败：${err.message}`);
+      }
+    });
+
+    document.getElementById("btn-reset-profile").addEventListener("click", async () => {
+      try {
+        await api.resetProfile();
+        this._renderColdSummary(null);
+        this.onToast("已重置兴趣画像，推荐流将恢复多元综合推荐");
+        if (this.onFeedNeedReload) this.onFeedNeedReload();
+      } catch (err) {
+        this.onToast(`重置画像失败：${err.message}`);
       }
     });
 
@@ -224,6 +235,11 @@ export class SettingsController {
       this.elProxy.value = s.proxy_url || "";
       this._renderColdSummary(s.cold_start_summary);
       this._renderStorageStats(s.storage);
+      const curBase = (this.elBase.value || "").trim().replace(/\/+$/, "");
+      this.modal.querySelectorAll("[data-preset]").forEach((btn) => {
+        const p = PRESETS[btn.dataset.preset];
+        btn.classList.toggle("active", Boolean(p && p.baseUrl === curBase));
+      });
     } catch (err) {
       this.onToast(`读取设置失败：${err.message}`);
     }

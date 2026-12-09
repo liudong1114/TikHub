@@ -423,18 +423,16 @@ def sample_github_star_history(
     return history
 
 
-def fetch_readme_raw(client: HttpClient, full_name: str, default_branch: str = "main") -> str:
+def fetch_readme_raw(client: HttpClient, full_name: str, default_branch: str = "") -> str:
     """Fetch raw README text from raw.githubusercontent.com without using GitHub API quota."""
-    branches: List[str] = []
-    for b in (default_branch, "main", "master"):
-        if b and b not in branches:
-            branches.append(b)
+    clean_branch = (default_branch or "").strip()
+    branches: List[str] = [clean_branch] if clean_branch else ["main", "master"]
     for branch in branches:
-        for fname in ("README.md", "readme.md", "README.MD", "README.rst"):
+        for fname in ("README.md", "readme.md", "README.rst"):
             raw_url = "https://raw.githubusercontent.com/{0}/{1}/{2}".format(
                 full_name, branch, fname
             )
-            txt = client.get_text(raw_url, timeout=8.0)
+            txt = client.get_text(raw_url, timeout=5.0)
             if txt:
                 return txt
     return ""

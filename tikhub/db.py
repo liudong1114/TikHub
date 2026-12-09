@@ -263,6 +263,7 @@ class Database:
         now = utc_now_iso()
 
         existing = self.get_repo_by_name(full_name)
+        canonical_full_name = existing["full_name"] if existing else full_name
         merged_sources: List[str] = list(repo.get("sources") or [])
         if existing:
             prev_sources = existing.get("sources") or []
@@ -278,7 +279,7 @@ class Database:
         eff_translated = bool(repo.get("ai_translated")) if "ai_translated" in repo else existing_translated
 
         fields: Dict[str, Any] = {
-            "full_name": full_name,
+            "full_name": canonical_full_name,
             "html_url": repo.get("html_url") or ("https://github.com/" + full_name),
             "homepage": repo.get("homepage") or "",
             "description": repo.get("description") or "",
@@ -292,10 +293,22 @@ class Database:
             "default_branch": repo.get("default_branch") or "main",
             "created_at": repo.get("created_at") or "",
             "pushed_at": repo.get("pushed_at") or "",
-            "latest_release_at": repo.get("latest_release_at") or "",
-            "latest_release_tag": repo.get("latest_release_tag") or "",
-            "stars_delta_24h": int(repo.get("stars_delta_24h") or 0),
-            "stars_delta_7d": int(repo.get("stars_delta_7d") or 0),
+            "latest_release_at": (
+                repo.get("latest_release_at")
+                if "latest_release_at" in repo
+                else (existing.get("latest_release_at") if existing else "")
+            ) or "",
+            "latest_release_tag": (
+                repo.get("latest_release_tag")
+                if "latest_release_tag" in repo
+                else (existing.get("latest_release_tag") if existing else "")
+            ) or "",
+            "stars_delta_24h": int(
+                (repo.get("stars_delta_24h") if "stars_delta_24h" in repo else (existing.get("stars_delta_24h") if existing else 0)) or 0
+            ),
+            "stars_delta_7d": int(
+                (repo.get("stars_delta_7d") if "stars_delta_7d" in repo else (existing.get("stars_delta_7d") if existing else 0)) or 0
+            ),
             "surge_score": float(repo.get("surge_score") or 0.0),
             "star_history_json": _json_dumps(repo.get("star_history") or []),
             "preview_images_json": _json_dumps(repo.get("preview_images") or []),
@@ -358,6 +371,19 @@ class Database:
                 (full_name.strip(),),
             ).fetchone()
         return _row_to_repo(row) if row else None
+
+    def get_known_repo_states(self) -> Dict[str, Dict[str, Any]]:
+        """Return lightweight lookup map keyed by lowercased full_name."""
+        with self.read_conn() as conn:
+            rows = conn.execute("SELECT id, full_name, is_filtered, is_demo FROM repos").fetchall()
+        return {
+            str(r["full_name"]).lower(): {
+                "id": int(r["id"]),
+                "is_filtered": bool(r["is_filtered"]),
+                "is_demo": bool(r["is_demo"]),
+            }
+            for r in rows
+        }
 
     def get_active_repos(self, include_demo: bool = True) -> List[Dict[str, Any]]:
         query = "SELECT * FROM repos WHERE is_filtered = 0"
@@ -423,10 +449,11 @@ class Database:
         return self.get_repo_by_id(repo_id)
 
     def get_untranslated_repos(self, limit: int = 20) -> List[Dict[str, Any]]:
-        """Return active non-demo repos that have not yet been AI-translated."""
+        """Return active non-demo feed repos that have not yet been AI-translated."""
         with self.read_conn() as conn:
             rows = conn.execute(
                 "SELECT * FROM repos WHERE is_filtered = 0 AND is_demo = 0 AND ai_translated = 0 "
+                "AND COALESCE(sources_json, '[]') != '[\"intent_search\"]' "
                 "ORDER BY surge_score DESC, id DESC LIMIT ?",
                 (int(limit),),
             ).fetchall()
@@ -438,7 +465,7 @@ class Database:
                 """
                 SELECT
                     COUNT(*) AS total,
-                    SUM(CASE WHEN is_filtered = 0 AND is_demo = 0 THEN 1 ELSE 0 END) AS real_active,
+                    SUM(CASE WHEN is_filtered = 0 AND is_demo = 0 AND COALESCE(sources_json, '[]') != '["intent_search"]' THEN 1 ELSE 0 END) AS real_active,
                     SUM(CASE WHEN is_filtered = 0 AND is_demo = 1 THEN 1 ELSE 0 END) AS demo_active,
                     SUM(CASE WHEN is_filtered = 1 THEN 1 ELSE 0 END) AS filtered
                 FROM repos
@@ -508,15 +535,23 @@ class Database:
     def get_seen_repo_ids(self) -> Set[int]:
         with self.read_conn() as conn:
             rows = conn.execute(
-                "SELECT DISTINCT repo_id FROM interactions "
-                "WHERE event_type IN ('impression', 'dwell', 'quick_skip', 'dismiss')"
+                """
+                SELECT DISTINCT repo_id FROM interactions
+                WHERE event_type IN (
+                    'impression', 'dwell', 'quick_skip', 'dismiss',
+                    'save', 'github_star', 'open_repo', 'open_demo'
+                )
+                UNION
+                SELECT repo_id FROM saved_repos
+                """
             ).fetchall()
         return {int(r["repo_id"]) for r in rows}
 
     def reset_seen_impressions(self) -> int:
         with self.write_conn() as conn:
             cur = conn.execute(
-                "DELETE FROM interactions WHERE event_type IN ('impression', 'dwell', 'quick_skip')"
+                "DELETE FROM interactions WHERE event_type IN "
+                "('impression', 'dwell', 'quick_skip', 'open_repo', 'open_demo')"
             )
             return cur.rowcount
 
@@ -628,6 +663,14 @@ class Database:
                 (key, _json_dumps(value), now),
             )
 
+    def reset_user_profile(self) -> None:
+        """Clear learned interest profile weights while keeping saved repos and settings intact."""
+        with self.write_conn() as conn:
+            conn.execute(
+                "DELETE FROM user_profile WHERE key IN "
+                "('sparse_weights', 'bucket_weights', 'dense_centroid', 'cold_start_summary')"
+            )
+
     def get_recent_interactions(self, limit: int = 200) -> List[Dict[str, Any]]:
         with self.read_conn() as conn:
             rows = conn.execute(
@@ -692,7 +735,8 @@ class Database:
         noise_cutoff = (now - timedelta(days=max(0, noise_ttl_days))).strftime("%Y-%m-%dT%H:%M:%SZ")
         dismissed_cutoff = (now - timedelta(days=max(0, dismissed_ttl_days))).strftime("%Y-%m-%dT%H:%M:%SZ")
         repo_cutoff = (now - timedelta(days=max(0, repo_ttl_days))).strftime("%Y-%m-%dT%H:%M:%SZ")
-        interaction_cutoff = (now - timedelta(days=max(0, interaction_ttl_days))).strftime("%Y-%m-%dT%H:%M:%SZ")
+        eff_interaction_ttl = max(int(interaction_ttl_days), int(repo_ttl_days))
+        interaction_cutoff = (now - timedelta(days=max(0, eff_interaction_ttl))).strftime("%Y-%m-%dT%H:%M:%SZ")
 
         deleted_repos = 0
         deleted_interactions = 0

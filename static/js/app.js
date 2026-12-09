@@ -222,7 +222,7 @@ async function triggerRefresh() {
 
 settingsCtrl = new SettingsController({
   onToast: showToast,
-  onFeedNeedReload: () => feedCtrl.reloadAll(),
+  onFeedNeedReload: (clearSeen = false) => feedCtrl.reloadAll(Boolean(clearSeen)),
   onSettingsChanged: (cfg) => {
     feedCtrl.setTranslateConfig(cfg);
     if (searchCtrl) searchCtrl.setTranslateConfig(cfg);
@@ -263,6 +263,10 @@ savedCtrl = new SavedController({
   onItemRemoved: (id) => {
     feedCtrl.syncUnsaved(id);
     if (searchCtrl) searchCtrl.syncSavedState(id, false);
+  },
+  onItemTranslated: (updatedRepo) => {
+    if (feedCtrl) feedCtrl.applyTranslatedRepo(updatedRepo);
+    if (searchCtrl) searchCtrl.applyTranslatedRepo(updatedRepo);
   },
 });
 
@@ -338,7 +342,7 @@ document.addEventListener("keydown", (e) => {
 });
 
 window.addEventListener("beforeunload", () => {
-  feedCtrl.flushCurrentDwell();
+  feedCtrl.flushCurrentDwell(true);
 });
 
 // Boot: truly zero-click — auto-fetch if database has no items yet

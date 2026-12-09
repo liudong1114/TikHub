@@ -189,27 +189,27 @@ def fetch_github_breakouts(client: HttpClient, github_token: str = "") -> List[D
             "created:>={0} stars:80..2500 fork:false".format(d30),
             "stars",
             "early_gem",
-            25,
+            30,
         ),
         (
             "github_search_fresh",
             "created:>={0} pushed:>={1} stars:>40 fork:false".format(d14, d7),
             "stars",
             "early_gem",
-            20,
+            25,
         ),
         (
             "github_search_revival",
             "created:<={0} pushed:>={1} stars:500..15000 fork:false".format(d180, d7),
             "updated",
             "revival",
-            15,
+            20,
         ),
     ]
 
     results: List[Dict[str, Any]] = []
     for src_name, q, sort, hint_bucket, per_page in queries:
-        if client.github_rate_remaining is not None and client.github_rate_remaining < 4:
+        if client.github_search_remaining is not None and client.github_search_remaining < 2:
             break
         encoded_q = urllib.parse.quote(q)
         url = (

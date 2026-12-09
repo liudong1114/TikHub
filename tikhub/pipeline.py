@@ -8,7 +8,7 @@ import queue
 import threading
 from typing import Any, Dict, List, Optional
 
-from tikhub.ai_client import analyze_repo_with_ai, fetch_embedding
+from tikhub.ai_client import analyze_repo_with_ai, fetch_embedding, heuristic_analyze_repo
 from tikhub.db import Database, utc_now_iso
 from tikhub.enrichment import hydrate_candidate, og_image_url
 from tikhub.http_client import HttpClient
@@ -192,7 +192,7 @@ def seed_demo_repos(db: Database) -> int:
             "stars_delta_24h": 72,
             "stars_delta_7d": 480,
             "surge_score": 0.71,
-            "bucket": "Web / 前端" and "viral_hit",
+            "bucket": "viral_hit",
             "ai_summary": "做 AI 工作流画布、思维导图与节点编辑器的事实标准开源前端库（React Flow）。",
             "ai_highlight": "几乎所有可视化 Agent 编排界面背后都在用的高扩展画布引擎",
             "ai_category": "数据 / 可视化",
@@ -347,19 +347,42 @@ class RefreshManager:
                 )
                 return
 
-            # Prioritize candidates already from multiple channels or with trending delta
-            candidates.sort(
-                key=lambda c: (
+            # Prioritize unseen & brand-new repos over already-seen/filtered ones so refresh quota yields fresh discoveries
+            known = self.db.get_known_repo_states()
+            seen_ids = self.db.get_seen_repo_ids()
+            dismissed_ids = self.db.get_dismissed_repo_ids()
+
+            def _cand_rank_key(c: Dict[str, Any]):
+                return (
                     len(c.get("sources") or []),
                     int(c.get("stars_today") or 0) + int(c.get("stars_week") or 0),
                     int((c.get("source_meta") or {}).get("hn_score") or 0),
-                ),
-                reverse=True,
-            )
+                )
+
+            brand_new: List[Dict[str, Any]] = []
+            unseen_existing: List[Dict[str, Any]] = []
+            seen_existing: List[Dict[str, Any]] = []
+            for c in candidates:
+                info = known.get(c["full_name"].lower())
+                if not info or info["is_demo"]:
+                    brand_new.append(c)
+                elif info["is_filtered"] or info["id"] in dismissed_ids:
+                    continue
+                elif info["id"] not in seen_ids:
+                    unseen_existing.append(c)
+                else:
+                    seen_existing.append(c)
+
+            brand_new.sort(key=_cand_rank_key, reverse=True)
+            unseen_existing.sort(key=_cand_rank_key, reverse=True)
+            seen_existing.sort(key=_cand_rank_key, reverse=True)
 
             # Cap per-refresh hydration budget to stay fast & polite to GitHub unauthenticated limits
             max_hydrate = 55 if github_token else 32
-            batch = candidates[:max_hydrate]
+            batch = (brand_new + unseen_existing)[:max_hydrate]
+            if len(batch) < max_hydrate:
+                spare = min(5, max_hydrate - len(batch))
+                batch.extend(seen_existing[:spare])
             total_batch = len(batch)
 
             self._emit(
@@ -437,9 +460,10 @@ class RefreshManager:
                 else:
                     to_analyze.append(item)
 
-            # Cap new AI calls at 25 per refresh
+            # Cap new AI calls at 32 per refresh; persist any overflow with heuristic analysis so nothing hydrated is wasted
             to_analyze.sort(key=lambda r: float(r.get("surge_score") or 0.0), reverse=True)
-            analyze_batch = to_analyze[:25]
+            analyze_batch = to_analyze[:32]
+            overflow_batch = to_analyze[32:]
             ai_total = len(analyze_batch)
             ai_label = "AI 大白话总结与反水军质检" if has_ai_key else "本地智能分类与标签提取（未配置 AI Key）"
 
@@ -500,6 +524,26 @@ class RefreshManager:
                             current=ai_done,
                             total=ai_total,
                         )
+
+            for extra_item in overflow_batch:
+                try:
+                    extra_item.pop("readme_excerpt", "")
+                    h_res = heuristic_analyze_repo(extra_item)
+                    extra_item["bucket"] = h_res["bucket"]
+                    extra_item["ai_summary"] = h_res["summary"]
+                    extra_item["ai_highlight"] = h_res["highlight"]
+                    extra_item["ai_category"] = h_res["category"]
+                    extra_item["ai_tags"] = h_res["tags"]
+                    extra_item["ai_quality_score"] = h_res["quality_score"]
+                    extra_item["ai_translated"] = False
+                    extra_item["is_filtered"] = False
+                    extra_item["is_demo"] = False
+                    extra_item["feature_vec"] = extract_repo_features(extra_item)
+                    repo_id = self.db.upsert_repo(extra_item)
+                    self.db.record_star_snapshot(repo_id, extra_item["stars"])
+                    newly_added += 1
+                except Exception:
+                    pass
 
             self.db.update_settings({"last_refresh_at": utc_now_iso()})
             prune_res = self.db.prune_storage(run_vacuum=True)

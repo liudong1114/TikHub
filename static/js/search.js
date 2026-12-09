@@ -2,7 +2,7 @@
 
 import { api } from "./api.js";
 import { formatCount } from "./chart.js";
-import { copyAiInstallPrompt } from "./prompt.js";
+import { copyAiInstallPrompt, copyText } from "./prompt.js";
 
 const RECENT_STORAGE_KEY = "tikhub_recent_searches";
 
@@ -531,7 +531,7 @@ export class SearchController {
         const nextSaved = !repo.is_saved;
         btn.disabled = true;
         try {
-          const res = await api.interact(id, nextSaved ? "save" : "unsave", 0);
+          const res = await api.interact(id, nextSaved ? "save" : "unsave", 0, { source: "search" });
           this.syncSavedState(id, nextSaved);
           if (this.onSavedStateChanged) this.onSavedStateChanged(id, nextSaved);
           if (res.github_starred) {
@@ -792,24 +792,16 @@ export class SearchController {
     if (copyCloneBtn) {
       copyCloneBtn.addEventListener("click", async () => {
         const cmd = `git clone https://github.com/${repo.full_name}.git`;
-        try {
-          await navigator.clipboard.writeText(cmd);
-          this.onToast("已复制 git clone 命令");
-        } catch (_) {
-          this.onToast(cmd);
-        }
+        const ok = await copyText(cmd);
+        this.onToast(ok ? "已复制 git clone 命令" : cmd);
       });
     }
 
     const copyQuickBtn = box.querySelector(`[data-detail-copy-quick="${repoId}"]`);
     if (copyQuickBtn && repo.ai_readme_zh && repo.ai_readme_zh.quickstart) {
       copyQuickBtn.addEventListener("click", async () => {
-        try {
-          await navigator.clipboard.writeText(repo.ai_readme_zh.quickstart);
-          this.onToast("已复制快速上手命令");
-        } catch (_) {
-          this.onToast("复制失败，请手动选中命令");
-        }
+        const ok = await copyText(repo.ai_readme_zh.quickstart);
+        this.onToast(ok ? "已复制快速上手命令" : "复制失败，请手动选中命令");
       });
     }
 
